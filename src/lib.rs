@@ -1,8 +1,9 @@
 #![allow(non_snake_case)]
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{TokenStream as TokenStream2, TokenTree};
 use quote::quote;
+use std::collections::BTreeMap;
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::{
     Attribute, Expr, ExprLit, Fields, ImplItem, ItemImpl, ItemStruct, Lit, Meta, Result, Token,
@@ -30,11 +31,17 @@ fn expand_api_dto(input: TokenStream) -> TokenStream {
 
             for attr in std::mem::take(&mut field.attrs) {
                 if attr.path().is_ident("api_property") || attr.path().is_ident("ApiProperty") {
-                    schema_attrs.push(schema_attr(&attr, false));
+                    match schema_attrs_for(&attr, false) {
+                        Ok(attrs) => schema_attrs.extend(attrs),
+                        Err(err) => return err.to_compile_error().into(),
+                    }
                 } else if attr.path().is_ident("api_property_optional")
                     || attr.path().is_ident("ApiPropertyOptional")
                 {
-                    schema_attrs.push(schema_attr(&attr, true));
+                    match schema_attrs_for(&attr, true) {
+                        Ok(attrs) => schema_attrs.extend(attrs),
+                        Err(err) => return err.to_compile_error().into(),
+                    }
                 } else {
                     retained_attrs.push(attr);
                 }
@@ -73,6 +80,13 @@ fn expand_api_controller(args: TokenStream, input: TokenStream) -> TokenStream {
         }
     };
 
+    let (impl_generics, _, where_clause) = item.generics.split_for_impl();
+    let native = item.attrs.iter().any(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "Controller")
+    });
     let mut controller_tags = options.tags;
     let mut controller_metadata = Vec::new();
     let mut retained_impl_attrs = Vec::new();
@@ -84,6 +98,17 @@ fn expand_api_controller(args: TokenStream, input: TokenStream) -> TokenStream {
         } else {
             retained_impl_attrs.push(attr);
         }
+    }
+    if native {
+        let mut metadata = controller_metadata.clone();
+        if !controller_tags.is_empty() {
+            metadata.push((
+                "swagger/apiUseTags",
+                quote!(::swagger::ApiTags(vec![#(#controller_tags),*])),
+            ));
+        }
+        // The Core expansion must see these before the inherent impl is consumed.
+        retained_impl_attrs.extend(native_metadata_attrs(&metadata));
     }
     item.attrs = retained_impl_attrs;
 
@@ -106,17 +131,27 @@ fn expand_api_controller(args: TokenStream, input: TokenStream) -> TokenStream {
                 retained.push(attr);
             }
         }
+        if native && route.is_some() {
+            retained.extend(native_metadata_attrs(&metadata));
+        }
         method.attrs = retained;
 
         if let Some((http_method, path)) = route {
             let mut all_metadata = controller_metadata.clone();
             all_metadata.extend(metadata);
+            let all_metadata = all_metadata.into_iter().map(|(_, value)| value);
+            let guards = method
+                .attrs
+                .iter()
+                .filter(|attr| attr.path().is_ident("cfg"));
             routes.push(quote! {
+                #(#guards)* {
                 controller = controller.with_route(::swagger::SwaggerRoute::from_metadata(
                     #path,
                     #http_method,
                     vec![#(#all_metadata),*],
                 ));
+                }
             });
         }
     }
@@ -129,7 +164,7 @@ fn expand_api_controller(args: TokenStream, input: TokenStream) -> TokenStream {
     quote! {
         #item
 
-        impl #controller_ty {
+        impl #impl_generics #controller_ty #where_clause {
             pub fn swagger_controller() -> ::swagger::SwaggerController {
                 let mut controller = ::swagger::SwaggerController::new(#base_path);
                 #(#tags)*
@@ -164,27 +199,105 @@ fn ensure_api_schema_derive(item: &mut ItemStruct) {
     }
 }
 
-fn schema_attr(attr: &Attribute, optional: bool) -> Attribute {
-    let already_nullable = attr
-        .meta
-        .require_list()
-        .ok()
-        .is_some_and(|list| list.tokens.to_string().contains("nullable"));
-    let tokens = match &attr.meta {
-        Meta::List(list) if optional && list.tokens.is_empty() => quote!(nullable = true),
-        Meta::List(list) if optional && !already_nullable => {
-            let tokens = &list.tokens;
-            quote!(#tokens, nullable = true)
-        }
+fn schema_attrs_for(attr: &Attribute, optional: bool) -> Result<Vec<Attribute>> {
+    let mut field_attrs = Vec::new();
+    let mut forwarded = Vec::new();
+    match &attr.meta {
+        Meta::Path(_) => {}
         Meta::List(list) => {
-            let tokens = &list.tokens;
-            quote!(#tokens)
+            for clause in schema_clauses(list.tokens.clone()) {
+                let first = clause.clone().into_iter().next();
+                if let Some(TokenTree::Ident(key)) = first {
+                    if key == "description" {
+                        let entry = syn::parse2::<Meta>(clause)?;
+                        let Meta::NameValue(entry) = entry else {
+                            return Err(syn::Error::new_spanned(
+                                entry,
+                                "description must be a string literal",
+                            ));
+                        };
+                        let Expr::Lit(ExprLit {
+                            lit: Lit::Str(description),
+                            ..
+                        }) = entry.value
+                        else {
+                            return Err(syn::Error::new_spanned(
+                                entry.value,
+                                "description must be a string literal",
+                            ));
+                        };
+                        field_attrs.push(parse_quote!(#[doc = #description]));
+                        continue;
+                    }
+                    if optional && key == "required" {
+                        continue;
+                    }
+                }
+                forwarded.push(clause);
+            }
         }
-        _ if optional => quote!(nullable = true),
-        _ => quote!(),
-    };
+        Meta::NameValue(_) => {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "use parentheses for property options",
+            ));
+        }
+    }
+    if optional {
+        forwarded.push(quote!(required = false));
+    }
+    if !forwarded.is_empty() {
+        field_attrs.push(parse_quote!(#[schema(#(#forwarded),*)]));
+    }
+    Ok(field_attrs)
+}
 
-    parse_quote!(#[schema(#tokens)])
+// Keep Utoipa's option grammar intact (e.g. value_type = Map<String, Value>).
+fn schema_clauses(tokens: TokenStream2) -> Vec<TokenStream2> {
+    let mut result = Vec::new();
+    let mut current = TokenStream2::new();
+    let mut angles = 0usize;
+    for token in tokens {
+        if let TokenTree::Punct(punct) = &token {
+            match punct.as_char() {
+                '<' => angles += 1,
+                '>' => angles = angles.saturating_sub(1),
+                ',' if angles == 0 => {
+                    result.push(std::mem::take(&mut current));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        current.extend([token]);
+    }
+    if !current.is_empty() {
+        result.push(current);
+    }
+    result
+}
+
+fn native_metadata_attrs(entries: &[(&str, TokenStream2)]) -> Vec<Attribute> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (key, value) in entries {
+        groups.entry(*key).or_default().push(value);
+    }
+    groups.into_iter().map(|(key, values)| {
+        parse_quote!(#[SetMetadata(#key, ::swagger::nativeMetadata({
+            let mut merged = ::serde_json::Value::Null;
+            for mut record in [#(#values),*] {
+                let next = record.as_object_mut()
+                    .and_then(|record| record.remove(#key))
+                    .unwrap_or(::serde_json::Value::Null);
+                match (&mut merged, next) {
+                    (::serde_json::Value::Array(current), ::serde_json::Value::Array(next)) => current.extend(next),
+                    (::serde_json::Value::Object(current), ::serde_json::Value::Object(next)) => current.extend(next),
+                    (current, next) => *current = next,
+                }
+            }
+            merged
+        }))])
+    }).collect()
 }
 
 #[derive(Default)]
@@ -241,45 +354,64 @@ fn route_attr(attr: &Attribute) -> Option<(String, String)> {
     ))
 }
 
-fn swagger_attr(attr: &Attribute) -> Option<TokenStream2> {
+fn swagger_attr(attr: &Attribute) -> Option<(&'static str, TokenStream2)> {
     match attr.path().segments.last()?.ident.to_string().as_str() {
         "ApiOperation" => {
             let object = attr_object_tokens(attr);
-            Some(quote!(::swagger::ApiOperation(
-                ::serde_json::json!(#object)
-            )))
+            Some((
+                "swagger/apiOperation",
+                quote!(::swagger::ApiOperation(::serde_json::json!(#object))),
+            ))
         }
         "ApiResponse" => {
             let object = attr_object_tokens(attr);
-            Some(quote!(::swagger::ApiResponse(::serde_json::json!(#object))))
+            Some((
+                "swagger/apiResponse",
+                quote!(::swagger::ApiResponse(::serde_json::json!(#object))),
+            ))
         }
         name if name.starts_with("Api") && name.ends_with("Response") => {
             let fn_name = syn::Ident::new(name, proc_macro2::Span::call_site());
             let object = attr_object_tokens(attr);
-            Some(quote!(::swagger::#fn_name(::serde_json::json!(#object))))
+            Some((
+                "swagger/apiResponse",
+                quote!(::swagger::#fn_name(::serde_json::json!(#object))),
+            ))
         }
         "ApiBearerAuth" => {
             let name = attr_first_string(attr);
             let expr = name
                 .map(|name| quote!(Some(#name)))
                 .unwrap_or_else(|| quote!(None));
-            Some(quote!(::swagger::ApiBearerAuth(#expr)))
+            Some((
+                "swagger/apiSecurity",
+                quote!(::swagger::ApiBearerAuth(#expr)),
+            ))
         }
         "ApiBasicAuth" => {
             let name = attr_first_string(attr);
             let expr = name
                 .map(|name| quote!(Some(#name)))
                 .unwrap_or_else(|| quote!(None));
-            Some(quote!(::swagger::ApiBasicAuth(#expr)))
+            Some((
+                "swagger/apiSecurity",
+                quote!(::swagger::ApiBasicAuth(#expr)),
+            ))
         }
         "ApiTags" => {
             let tags = attr_string_args(attr);
-            Some(quote!(::swagger::ApiTags(vec![#(#tags),*])))
+            Some((
+                "swagger/apiUseTags",
+                quote!(::swagger::ApiTags(vec![#(#tags),*])),
+            ))
         }
         "ApiParam" | "ApiQuery" | "ApiBody" | "ApiHeader" => {
             let fn_name = attr.path().segments.last()?.ident.clone();
             let object = attr_object_tokens(attr);
-            Some(quote!(::swagger::#fn_name(::serde_json::json!(#object))))
+            Some((
+                "swagger/apiParameters",
+                quote!(::swagger::#fn_name(::serde_json::json!(#object))),
+            ))
         }
         _ => None,
     }
@@ -292,10 +424,10 @@ fn attr_object_tokens(attr: &Attribute) -> TokenStream2 {
     if list.tokens.is_empty() {
         return quote!({});
     }
-    if let Ok(expr) = list.parse_args::<Expr>() {
-        if matches!(expr, Expr::Lit(ExprLit { .. })) {
-            return quote!({ "description": #expr });
-        }
+    if let Ok(expr) = list.parse_args::<Expr>()
+        && matches!(expr, Expr::Lit(ExprLit { .. }))
+    {
+        return quote!({ "description": #expr });
     }
     let pairs = Punctuated::<Expr, Token![,]>::parse_terminated
         .parse2(list.tokens.clone())
@@ -389,4 +521,36 @@ fn openapi_path(path: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dto_options_translate_description_and_enforce_optional_not_nullable() {
+        let attr = parse_quote!(#[ApiPropertyOptional(description = "Short name", required = true, value_type = Map<String, Value>)]);
+        let attrs = schema_attrs_for(&attr, true).unwrap();
+        let rendered = quote!(#(#attrs)*).to_string();
+        assert!(rendered.contains("doc = \"Short name\""));
+        assert!(rendered.contains("required = false"));
+        assert!(rendered.contains("value_type = Map < String , Value >"));
+        assert!(!rendered.contains("required = true"));
+        assert!(!rendered.contains("nullable"));
+        let attr = parse_quote!(#[ApiProperty(description = false)]);
+        assert!(schema_attrs_for(&attr, false).is_err());
+    }
+
+    #[test]
+    fn groups_repeated_entries_into_one_core_attribute_per_key() {
+        let one = parse_quote!(#[ApiQuery(name = "first")]);
+        let two = parse_quote!(#[ApiQuery(name = "second")]);
+        let attrs =
+            native_metadata_attrs(&[swagger_attr(&one).unwrap(), swagger_attr(&two).unwrap()]);
+        assert_eq!(attrs.len(), 1);
+        let rendered = quote!(#(#attrs)*).to_string();
+        assert!(rendered.contains("SetMetadata"));
+        assert!(rendered.contains("\"first\""));
+        assert!(rendered.contains("\"second\""));
+    }
 }

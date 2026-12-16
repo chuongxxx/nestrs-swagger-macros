@@ -1,0 +1,14 @@
+[package]
+name = "swagger-macro-runtime-test"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nestrs-swagger-macros = { path = "../.." }
+swagger = { package = "nestrs-swagger", version = "=0.2.3" }
+nest-core = { package = "nestrs-nest", version = "=0.2.3" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros"] }
+utoipa = "5"
