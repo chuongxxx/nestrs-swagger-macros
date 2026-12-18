@@ -30,7 +30,10 @@ fn expand_api_dto(input: TokenStream) -> TokenStream {
             let mut retained_attrs = Vec::new();
 
             for attr in std::mem::take(&mut field.attrs) {
-                if attr.path().is_ident("api_property") || attr.path().is_ident("ApiProperty") {
+                if attr.path().is_ident("api_property") || attr.path().is_ident("ApiProperty")
+                    || attr.path().is_ident("ApiResponseProperty")
+                    || attr.path().is_ident("api_response_property")
+                {
                     match schema_attrs_for(&attr, false) {
                         Ok(attrs) => schema_attrs.extend(attrs),
                         Err(err) => return err.to_compile_error().into(),
@@ -202,6 +205,8 @@ fn ensure_api_schema_derive(item: &mut ItemStruct) {
 fn schema_attrs_for(attr: &Attribute, optional: bool) -> Result<Vec<Attribute>> {
     let mut field_attrs = Vec::new();
     let mut forwarded = Vec::new();
+    let response = attr.path().is_ident("ApiResponseProperty")
+        || attr.path().is_ident("api_response_property");
     match &attr.meta {
         Meta::Path(_) => {}
         Meta::List(list) => {
@@ -229,7 +234,7 @@ fn schema_attrs_for(attr: &Attribute, optional: bool) -> Result<Vec<Attribute>> 
                         field_attrs.push(parse_quote!(#[doc = #description]));
                         continue;
                     }
-                    if optional && key == "required" {
+                    if (optional && key == "required") || (response && key == "read_only") {
                         continue;
                     }
                 }
@@ -242,6 +247,9 @@ fn schema_attrs_for(attr: &Attribute, optional: bool) -> Result<Vec<Attribute>> 
                 "use parentheses for property options",
             ));
         }
+    }
+    if response {
+        forwarded.push(quote!(read_only = true));
     }
     if optional {
         forwarded.push(quote!(required = false));
@@ -553,4 +561,15 @@ mod tests {
         assert!(rendered.contains("\"first\""));
         assert!(rendered.contains("\"second\""));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn response_property_is_read_only_and_preserves_options() {
+    let attr = parse_quote!(#[ApiResponseProperty(description = "Created", format = "date-time")]);
+    let attrs = schema_attrs_for(&attr, false).unwrap();
+    let output = quote!(#(#attrs)*).to_string();
+    assert!(output.contains("read_only = true"));
+    assert!(output.contains("Created"));
+    assert!(output.contains("date-time"));
 }
